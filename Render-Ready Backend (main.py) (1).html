@@ -1,0 +1,447 @@
+"""
+वैदिक ज्योतिष एवं AI आचार्य — प्रोडक्शन बैकएंड (FastAPI + SQLite WAL + WebSocket E2EE)
+यह फ़ाइल Render.com के मुफ़्त प्लान पर सीधे चलने के लिए तैयार है।
+"""
+
+import os
+import json
+import uuid
+import base64
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import httpx
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+load_dotenv()
+
+# =============================================================================
+# 1. कॉन्फ़िगरेशन (Environment Variables)
+# =============================================================================
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "app.db"
+FRONTEND_FILE = BASE_DIR / "vedic_ai_acharya.html"
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
+ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "*").split(",")
+
+app = FastAPI(title="Vedic Jyotish & E2EE Chat API", version="2.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# =============================================================================
+# 2. SQLite (WAL Mode) डेटाबेस सेटअप
+# =============================================================================
+def get_db() -> sqlite3.Connection:
+    """SQLite कनेक्शन लौटाता है (WAL मोड के साथ सुरक्षित और तेज़)।"""
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def init_db() -> None:
+    """स्टार्टअप पर आवश्यक टेबल्स और प्रारंभिक सत्यापित ज्योतिषी जोड़ता है।"""
+    conn = get_db()
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS astrologers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                degree TEXT NOT NULL,
+                institution TEXT NOT NULL,
+                experience INTEGER NOT NULL,
+                specializations TEXT NOT NULL,
+                fee TEXT NOT NULL DEFAULT 'मुफ़्त',
+                bio TEXT NOT NULL DEFAULT '',
+                verified INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS e2ee_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                room_id TEXT NOT NULL,
+                sender_role TEXT NOT NULL,
+                iv TEXT NOT NULL,
+                ciphertext TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+
+        # यदि टेबल खाली है तो 3 प्रारंभिक सत्यापित ज्योतिषी जोड़ें
+        count = conn.execute("SELECT COUNT(*) FROM astrologers").fetchone()[0]
+        if count == 0:
+            now = datetime.utcnow().isoformat()
+            seed_data = [
+                (
+                    "ASTRO-2026-1001",
+                    "आचार्य राघवेंद्र शास्त्री",
+                    "ज्योतिष आचार्य",
+                    "संपूर्णानंद संस्कृत विश्वविद्यालय, वाराणसी",
+                    18,
+                    json.dumps(["वैदिक कुंडली", "पंचांग व मुहूर्त"], ensure_ascii=False),
+                    "₹251",
+                    "बृहत् पाराशर होरा शास्त्र और विवाह-मुहूर्त के 18 वर्षों के अनुभवी विद्वान।",
+                    1,
+                    now,
+                ),
+                (
+                    "ASTRO-2026-1002",
+                    "डॉ. विदुषी त्रिपाठी",
+                    "PhD वैदिक ज्योतिष",
+                    "काशी हिंदू विश्वविद्यालय (BHU)",
+                    14,
+                    json.dumps(["वैदिक कुंडली", "हस्तरेखा विज्ञान", "प्रश्न शास्त्र"], ensure_ascii=False),
+                    "₹351",
+                    "सामुद्रिक शास्त्र, करियर एवं शिक्षा ज्योतिष की शोधार्थी व परामर्शदाता।",
+                    1,
+                    now,
+                ),
+                (
+                    "ASTRO-2026-1003",
+                    "पं. देवदत्त मिश्र",
+                    "ज्योतिष विशारद",
+                    "पारंपरिक गुरुकुल, प्रयागराज",
+                    22,
+                    json.dumps(["हस्तरेखा विज्ञान", "वास्तु शास्त्र"], ensure_ascii=False),
+                    "मुफ़्त",
+                    "बृहत् संहिता आधारित हस्तरेखा और वास्तु परामर्श में 22 वर्षों का अनुभव।",
+                    1,
+                    now,
+                ),
+            ]
+            conn.executemany(
+                """
+                INSERT INTO astrologers
+                (id, name, degree, institution, experience, specializations, fee, bio, verified, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                seed_data,
+            )
+            conn.commit()
+    finally:
+        conn.close()
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    init_db()
+
+
+# =============================================================================
+# 3. Pydantic रिक्वेस्ट मॉडल्स
+# =============================================================================
+class AstrologerRegisterRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    degree: str = Field(..., min_length=2, max_length=120)
+    institution: str = Field(..., min_length=2, max_length=200)
+    experience: int = Field(..., ge=1, le=75)
+    specializations: List[str] = Field(..., min_length=1)
+    fee: str = Field(default="मुफ़्त", max_length=50)
+    bio: str = Field(default="", max_length=500)
+
+
+class AIChatRequest(BaseModel):
+    message: str = Field(..., min_length=1, max_length=2000)
+    context: Optional[str] = Field(default="")
+
+
+# =============================================================================
+# 4. मुख्य वेब पेज, PWA Manifest और Privacy Policy रूट्स
+# =============================================================================
+@app.get("/")
+async def serve_frontend():
+    """मुख्य मोबाइल वेब ऐप (vedic_ai_acharya.html) को सर्व करता है।"""
+    if not FRONTEND_FILE.exists():
+        raise HTTPException(
+            status_code=404,
+            detail="vedic_ai_acharya.html फ़ाइल नहीं मिली। कृपया इसे main.py के साथ एक ही फ़ोल्डर में रखें।",
+        )
+    return FileResponse(FRONTEND_FILE)
+
+
+@app.get("/manifest.json")
+async def serve_pwa_manifest():
+    """फ़ोन पर 'Add to Home Screen' (PWA) इंस्टॉल के लिए मेनिफ़ेस्ट।"""
+    return JSONResponse(
+        {
+            "name": "वैदिक ज्योतिष एवं AI आचार्य",
+            "short_name": "वैदिक ज्योतिष",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#FBF8F3",
+            "theme_color": "#5B1E3D",
+            "description": "प्रामाणिक वैदिक कुंडली, सामुद्रिक हस्तरेखा एवं एंड-टू-एंड एन्क्रिप्टेड परामर्श।",
+        }
+    )
+
+
+@app.get("/privacy", response_class=HTMLResponse)
+async def serve_privacy_policy():
+    """Play Store और वेबसाइट के लिए गोपनीयता नीति पेज।"""
+    return """
+    <!DOCTYPE html>
+    <html lang="hi">
+    <head>
+      <meta charset="UTF-8" />
+      <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+      <title>गोपनीयता नीति — वैदिक ज्योतिष एवं AI आचार्य</title>
+      <style>
+        body { font-family: sans-serif; max-width: 720px; margin: 32px auto; padding: 0 16px; line-height: 1.7; color: #222; background: #FBF8F3; }
+        h1, h2 { color: #5B1E3D; }
+        .card { background: #fff; padding: 24px; border-radius: 12px; border: 1px solid #e5d5b5; }
+      </style>
+    </head>
+    <body>
+      <div class="card">
+        <h1>गोपनीयता नीति (Privacy Policy)</h1>
+        <p><strong>वैदिक ज्योतिष एवं AI आचार्य</strong> आपकी गोपनीयता का सम्मान करता है।</p>
+        <h2>1. डेटा उपयोग</h2>
+        <p>आपके द्वारा दिया गया जन्म विवरण और हथेली की फ़ोटो केवल कुंडली एवं हस्तरेखा विश्लेषण के लिए उपयोग की जाती है।</p>
+        <h2>2. एंड-टू-एंड एन्क्रिप्शन (E2EE)</h2>
+        <p>चैट संदेश आपके डिवाइस पर ही AES-256-GCM से एन्क्रिप्ट होते हैं। सर्वर केवल एन्क्रिप्टेड पैकेट (Ciphertext व IV) रिले करता है।</p>
+        <h2>3. पारंपरिक सूचना</h2>
+        <p>यह सेवा पारंपरिक वैदिक ज्योतिष एवं सामुद्रिक शास्त्र पर आधारित है। चिकित्सा, कानूनी या वित्तीय निर्णयों के लिए संबंधित विशेषज्ञ से परामर्श लें।</p>
+      </div>
+    </body>
+    </html>
+    """
+
+
+@app.get("/api/health")
+async def health_check():
+    """सर्वर और डेटाबेस की स्थिति जाँचने का एंडपॉइंट।"""
+    return {
+        "status": "ok",
+        "database": "sqlite-wal",
+        "ai_configured": bool(GEMINI_API_KEY),
+    }
+
+
+# =============================================================================
+# 5. ज्योतिषी डायरेक्टरी एवं पंजीकरण APIs (SQLite)
+# =============================================================================
+@app.get("/api/astrologers")
+async def list_astrologers():
+    """डेटाबेस से सभी पंजीकृत ज्योतिषियों की सूची देता है।"""
+    conn = get_db()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM astrologers ORDER BY created_at DESC"
+        ).fetchall()
+        result = []
+        for r in rows:
+            try:
+                specs = json.loads(r["specializations"])
+            except Exception:
+                specs = []
+            result.append(
+                {
+                    "id": r["id"],
+                    "name": r["name"],
+                    "degree": r["degree"],
+                    "institution": r["institution"],
+                    "experience": r["experience"],
+                    "specializations": specs,
+                    "fee": r["fee"],
+                    "bio": r["bio"],
+                    "verified": bool(r["verified"]),
+                    "isNew": not bool(r["verified"]),
+                }
+            )
+        return {"astrologers": result}
+    finally:
+        conn.close()
+
+
+@app.post("/api/astrologers/register")
+async def register_astrologer(req: AstrologerRegisterRequest):
+    """नए ज्योतिषी को SQLite डेटाबेस में पंजीकृत करता है।"""
+    astro_id = f"ASTRO-2026-{uuid.uuid4().hex[:4].upper()}"
+    now = datetime.utcnow().isoformat()
+
+    conn = get_db()
+    try:
+        conn.execute(
+            """
+            INSERT INTO astrologers
+            (id, name, degree, institution, experience, specializations, fee, bio, verified, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                astro_id,
+                req.name.strip(),
+                req.degree.strip(),
+                req.institution.strip(),
+                req.experience,
+                json.dumps(req.specializations, ensure_ascii=False),
+                req.fee.strip() or "मुफ़्त",
+                req.bio.strip(),
+                now,
+            ),
+        )
+        conn.commit()
+        return {"id": astro_id, "status": "registered"}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"पंजीकरण सेव करने में त्रुटि: {exc}")
+    finally:
+        conn.close()
+
+
+# =============================================================================
+# 6. सुरक्षित सर्वर-साइड Gemini AI एंडपॉइंट्स
+# =============================================================================
+async def call_gemini(parts: list, system_instruction: str) -> str:
+    """सर्वर पर सुरक्षित GEMINI_API_KEY से AI उत्तर प्राप्त करता है।"""
+    if not GEMINI_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="सर्वर पर GEMINI_API_KEY सेट नहीं है। Render Environment Variables में इसे जोड़ें।",
+        )
+
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
+    }
+    try:
+        async with httpx.AsyncClient(timeout=45.0) as client:
+            resp = await client.post(
+                GEMINI_URL,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json=payload,
+            )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=502, detail="AI सेवा अभी व्यस्त है, कृपया पुनः प्रयास करें।")
+        data = resp.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"]
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(status_code=502, detail="AI सर्वर से संपर्क नहीं हो सका।")
+
+
+@app.post("/api/ai-chat")
+async def ai_astrologer_chat(req: AIChatRequest):
+    """स्रोत-आधारित AI ज्योतिषी चैट एंडपॉइंट।"""
+    sys_prompt = (
+        "आप आचार्य AI (शोध-आधारित वैदिक ज्योतिष सहायक) हैं। "
+        "सरल और स्पष्ट हिंदी में 2 से 4 वाक्यों में उत्तर दें और अंत में प्रामाणिक ग्रंथ का स्रोत लिखें "
+        "(जैसे: [स्रोत: बृहत् पाराशर होरा शास्त्र], [स्रोत: बृहत् संहिता - वराहमिहिर])। "
+        "अंधविश्वास, भय या चिकित्सा/वित्तीय दावे बिल्कुल न करें।"
+    )
+    user_text = req.message.strip()
+    if req.context:
+        user_text += f"\n\nसंदर्भ:\n{req.context[:600]}"
+    reply = await call_gemini([{"text": user_text}], sys_prompt)
+    return {"reply": reply}
+
+
+@app.post("/api/palm")
+async def analyze_palm_api(file: UploadFile = File(...)):
+    """हथेली की फ़ोटो का सामुद्रिक शास्त्र विश्लेषण।"""
+    if not file.content_type or not file.content_type.startswith("image/"):
+        raise HTTPException(status_code=400, detail="कृपया केवल इमेज फ़ाइल अपलोड करें।")
+    image_bytes = await file.read()
+    if len(image_bytes) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="फ़ोटो का आकार 5MB से कम होना चाहिए।")
+
+    b64 = base64.b64encode(image_bytes).decode("utf-8")
+    sys_prompt = (
+        "आप सामुद्रिक शास्त्र के प्रामाणिक विद्वान हैं। यदि फ़ोटो धुंधली या हथेली की नहीं है, तो विनम्रता से स्पष्ट फ़ोटो माँगें। "
+        "यदि हथेली स्पष्ट है, तो जीवन, मस्तिष्क, हृदय और भाग्य रेखा का संक्षिप्त विश्लेषण करें और [स्रोत: बृहत् संहिता - वराहमिहिर] लिखें।"
+    )
+    parts = [
+        {"text": "कृपया इस हथेली की फ़ोटो का शास्त्रीय विश्लेषण करें।"},
+        {"inline_data": {"mime_type": file.content_type, "data": b64}},
+    ]
+    result = await call_gemini(parts, sys_prompt)
+    return {"result": result}
+
+
+# =============================================================================
+# 7. रियल-टाइम E2EE WebSocket चैट रिले (Zero-Knowledge Server)
+# =============================================================================
+class RoomConnectionManager:
+    """रूम के अनुसार सक्रिय WebSocket कनेक्शन प्रबंधित करता है।"""
+
+    def __init__(self) -> None:
+        self.rooms: Dict[str, List[WebSocket]] = {}
+
+    async def connect(self, room_id: str, ws: WebSocket) -> None:
+        await ws.accept()
+        self.rooms.setdefault(room_id, []).append(ws)
+
+    def disconnect(self, room_id: str, ws: WebSocket) -> None:
+        if room_id in self.rooms and ws in self.rooms[room_id]:
+            self.rooms[room_id].remove(ws)
+            if not self.rooms[room_id]:
+                del self.rooms[room_id]
+
+    async def broadcast(self, room_id: str, payload: dict, sender: WebSocket) -> None:
+        for ws in list(self.rooms.get(room_id, [])):
+            if ws is not sender:
+                try:
+                    await ws.send_json(payload)
+                except Exception:
+                    self.disconnect(room_id, ws)
+
+
+ws_manager = RoomConnectionManager()
+
+
+@app.websocket("/ws/chat/{room_id}")
+async def websocket_e2ee_chat(ws: WebSocket, room_id: str):
+    """केवल एन्क्रिप्टेड पैकेट (iv + ciphertext) को SQLite में सेव और रिले करता है।"""
+    await ws_manager.connect(room_id, ws)
+    try:
+        while True:
+            raw_data = await ws.receive_json()
+            sender_role = str(raw_data.get("sender_role", "user"))[:20]
+            iv = str(raw_data.get("iv", ""))
+            ciphertext = str(raw_data.get("ciphertext", ""))
+
+            if iv and ciphertext:
+                now = datetime.utcnow().isoformat()
+                conn = get_db()
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO e2ee_messages (room_id, sender_role, iv, ciphertext, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (room_id, sender_role, iv, ciphertext, now),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                await ws_manager.broadcast(
+                    room_id,
+                    {
+                        "room_id": room_id,
+                        "sender_role": sender_role,
+                        "iv": iv,
+                        "ciphertext": ciphertext,
+                        "created_at": now,
+                    },
+                    sender=ws,
+                )
+    except WebSocketDisconnect:
+        ws_manager.disconnect(room_id, ws)
